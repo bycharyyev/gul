@@ -37,6 +37,12 @@ export interface PaymentWebhookInput {
   headers: Readonly<Record<string, string | string[] | undefined>>;
 }
 
+/** About the customer's request, for acquirers that must be told who is paying (FreeKassa API). */
+export interface PaymentInitiationContext {
+  /** The customer's address as our nginx saw it (X-Real-IP). */
+  clientIp?: string;
+}
+
 /**
  * Every payment method (card, SBP, MIR, crypto, manual) implements this contract.
  * New providers register in PaymentProviderRegistry — orders/payments code never
@@ -55,7 +61,7 @@ export interface PaymentProvider {
    * crashes after the gateway accepts the charge but before we record the result, retrying
    * `initiate` with the same key must not double-charge.
    */
-  initiate(order: Order, idempotencyKey: string): Promise<PaymentInitiationResult>;
+  initiate(order: Order, idempotencyKey: string, context?: PaymentInitiationContext): Promise<PaymentInitiationResult>;
 
   /** Optional because a manual/offline provider has no remote transaction to query. */
   lookup?(input: {

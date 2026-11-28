@@ -13,6 +13,7 @@ import { Queue } from "bullmq";
 import { Prisma, type CurrencyCode, type Payment, type PaymentStatus } from "@prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import { PaymentProviderRegistry } from "./payment-provider.registry";
+import type { PaymentInitiationContext } from "./providers/payment-provider.interface";
 import { TOPUP_QUEUE } from "../queue/queue.module";
 import { AuditLogService } from "../audit-log/audit-log.service";
 import { isStaffRole } from "../common/staff-role";
@@ -45,7 +46,12 @@ export class PaymentsService {
     return key;
   }
 
-  async initiate(orderId: string, requester: { userId: string; role: string }, requestedKey?: string) {
+  async initiate(
+    orderId: string,
+    requester: { userId: string; role: string },
+    requestedKey?: string,
+    context: PaymentInitiationContext = {},
+  ) {
     const order = await this.prisma.order.findUnique({
       where: { id: orderId },
       include: { paymentMethod: true },
@@ -91,7 +97,8 @@ export class PaymentsService {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${order.id}, 0))`;
         const currentOrder = await tx.order.findUnique({
           where: { id: order.id },
-          include: { paymentMethod: true },
+          // The customer's e-mail only: FreeKassa's API asks for it. Never the whole User row.
+          include: { paymentMethod: true, user: { select: { email: true } } },
         });
         if (!currentOrder || currentOrder.status !== "PENDING_PAYMENT") {
           throw new BadRequestException("Order is not awaiting payment");
@@ -134,7 +141,7 @@ export class PaymentsService {
     const provider = this.providers.resolve(initiationOrder.paymentMethod.provider);
     let result: Awaited<ReturnType<typeof provider.initiate>>;
     try {
-      result = await provider.initiate(initiationOrder, idempotencyKey);
+      result = await provider.initiate(initiationOrder, idempotencyKey, context);
     } catch (err) {
       await this.prisma.payment.update({
         where: { id: payment.id },

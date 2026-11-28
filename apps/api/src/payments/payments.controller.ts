@@ -41,8 +41,10 @@ export class PaymentsController {
     @Param("id") id: string,
     @CurrentUser() user: { userId: string; role: string },
     @Headers("idempotency-key") idempotencyKey?: string,
+    // Written by our nginx from the connecting address; a client cannot choose it.
+    @Headers("x-real-ip") clientIp?: string,
   ) {
-    return this.payments.initiate(id, user, idempotencyKey);
+    return this.payments.initiate(id, user, idempotencyKey, { clientIp });
   }
 
   @UseGuards(JwtAuthGuard, RolesGuard)

@@ -4,6 +4,7 @@ import { createHash, createHmac, timingSafeEqual } from "crypto";
 import type Redis from "ioredis";
 import { REDIS_CLIENT } from "../../queue/queue.module";
 import type {
+  PaymentInitiationContext,
   PaymentInitiationResult,
   PaymentLookupResult,
   PaymentLookupStatus,
@@ -22,12 +23,22 @@ const DEFAULT_NOTIFY_IPS = ["168.119.157.136", "168.119.60.227", "178.154.197.79
 const SUPPORTED_CURRENCIES = new Set(["RUB", "USD", "EUR", "KZT"]);
 
 /**
- * Our payment method -> FreeKassa's payment system id, sent as `i` on the hosted form. Without it
- * the form offers only some systems (2026-11-20, desk 78024: FKwallet, YooMoney, SBP and crypto,
- * no card), so a customer who chose "card" on our site could not pay by card. Ids are from the
- * shop's own /currencies list: 36 Card RUB, 42 SBP, 12 MIR.
+ * Our payment method -> FreeKassa's payment system id (`i`). For these the order is created through
+ * the API (/orders/create), which returns the payment page for exactly that system. FreeKassa's
+ * account manager requires the API, not the hosted form, for card and SBP: through the form desk
+ * 78024's card and SBP payers were all sent to an FKwallet invoice (2026-11-20). 44 is SBP by QR
+ * code, per the manager; 42 ("СБП" in the shop's /currencies list) also ended in FKwallet.
+ * Override with FREEKASSA_METHOD_IDS ("CARD:36,SBP:44").
  */
-const METHOD_SYSTEM_ID: Record<string, number> = { CARD: 36, SBP: 42, MIR: 12 };
+const DEFAULT_METHOD_SYSTEM_IDS: Record<string, number> = { CARD: 36, SBP: 44, MIR: 12 };
+
+/** The payer's public address, or null for loopback, private ranges and anything malformed. */
+export function usableClientIp(ip: string | undefined): string | null {
+  const v = (ip ?? "").trim();
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(v)) return null;
+  if (/^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|0\.)/.test(v)) return null;
+  return v;
+}
 
 /** FreeKassa order status -> our normalised status (docs §2.3). */
 const STATUS: Record<number, PaymentLookupStatus> = {
@@ -44,6 +55,8 @@ export interface FreeKassaConfig {
   secretWord2: string;
   apiKey: string;
   allowedIps: string[];
+  /** Our method code -> FreeKassa payment system id, for orders created through the API. */
+  methodSystemIds?: Record<string, number>;
 }
 
 export function freeKassaConfigFromEnv(env: NodeJS.ProcessEnv = process.env): FreeKassaConfig | null {
@@ -56,7 +69,19 @@ export function freeKassaConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Fr
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
-  return { shopId, secretWord1, secretWord2, apiKey, allowedIps: allowedIps.length ? allowedIps : DEFAULT_NOTIFY_IPS };
+  const methodSystemIds = { ...DEFAULT_METHOD_SYSTEM_IDS };
+  for (const pair of (env.FREEKASSA_METHOD_IDS ?? "").split(",")) {
+    const [code, id] = pair.split(":").map((x) => x.trim());
+    if (code && /^\d+$/.test(id ?? "")) methodSystemIds[code.toUpperCase()] = Number(id);
+  }
+  return {
+    shopId,
+    secretWord1,
+    secretWord2,
+    apiKey,
+    allowedIps: allowedIps.length ? allowedIps : DEFAULT_NOTIFY_IPS,
+    methodSystemIds,
+  };
 }
 
 const md5 = (s: string) => createHash("md5").update(s).digest("hex");
@@ -138,23 +163,42 @@ export class FreeKassaPaymentProvider implements PaymentProvider {
   }
 
   async initiate(
-    order: Order & { paymentMethod?: { code: string } | null },
+    order: Order & { paymentMethod?: { code: string } | null; user?: { email: string | null } | null },
     idempotencyKey: string,
+    context: PaymentInitiationContext = {},
   ): Promise<PaymentInitiationResult> {
-    const { shopId, secretWord1 } = this.cfg();
+    const cfg = this.cfg();
     const currency = String(order.currency);
     if (!SUPPORTED_CURRENCIES.has(currency)) {
       throw new BadRequestException("PAYMENT_CURRENCY_NOT_SUPPORTED");
     }
     const amount = money(order.amountCharged.toString());
+    const ids = cfg.methodSystemIds ?? DEFAULT_METHOD_SYSTEM_IDS;
+    const system = order.paymentMethod ? ids[order.paymentMethod.code] : undefined;
+
+    if (system) {
+      // FreeKassa wants the payer's real e-mail and address (127.0.0.1 is refused). A customer
+      // without an e-mail gets a per-order address on our own domain rather than someone else's.
+      const ip = usableClientIp(context.clientIp);
+      if (!ip) throw new BadRequestException("PAYMENT_CLIENT_IP_UNKNOWN");
+      const email = order.user?.email?.trim() || `order-${order.id}@gulyaly.pro`;
+      const res = await this.api<{ orderId?: number; location?: string }>("/orders/create", {
+        paymentId: idempotencyKey,
+        i: system,
+        email,
+        ip,
+        amount,
+        currency,
+      });
+      if (!res.location) throw new ServiceUnavailableException("FreeKassa returned no payment page");
+      return { providerRef: idempotencyKey, redirectUrl: res.location };
+    }
+
+    // No system for this method: the hosted form, where the payer picks one.
     // Signature: MD5(shop:amount:secret1:currency:order) -- with the exact strings sent below.
-    const sign = md5(`${shopId}:${amount}:${secretWord1}:${currency}:${idempotencyKey}`);
+    const sign = md5(`${cfg.shopId}:${amount}:${cfg.secretWord1}:${currency}:${idempotencyKey}`);
     const url = new URL(PAY_URL);
-    const params = new URLSearchParams({ m: shopId, oa: amount, currency, o: idempotencyKey, s: sign, lang: "ru" });
-    // Not part of the signature (docs §1.2), so it cannot invalidate one.
-    const system = order.paymentMethod ? METHOD_SYSTEM_ID[order.paymentMethod.code] : undefined;
-    if (system) params.set("i", String(system));
-    url.search = params.toString();
+    url.search = new URLSearchParams({ m: cfg.shopId, oa: amount, currency, o: idempotencyKey, s: sign, lang: "ru" }).toString();
     return { providerRef: idempotencyKey, redirectUrl: url.toString() };
   }
 
