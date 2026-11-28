@@ -58,21 +58,69 @@ describe("FreeKassaPaymentProvider.initiate", () => {
     expect(res.providerRef).toBe("idem-1");
   });
 
-  it("asks the form for the payment system the customer chose on our site", async () => {
-    const { provider } = setup();
-    const withMethod = (code: string) =>
-      ({ currency: "RUB", amountCharged: new Prisma.Decimal("100.11"), paymentMethod: { code } }) as never;
-    const system = async (code: string) =>
-      new URL((await provider.initiate(withMethod(code), "idem-1")).redirectUrl!).searchParams.get("i");
-    expect(await system("CARD")).toBe("36");
-    expect(await system("SBP")).toBe("42");
-    expect(await system("MIR")).toBe("12");
-    // No method on the order, or one FreeKassa has no system for: the form offers its own choice.
-    expect(new URL((await provider.initiate(order, "idem-1")).redirectUrl!).searchParams.has("i")).toBe(false);
-    expect(await system("CRYPTO")).toBeNull();
-    // The signature does not cover `i`.
-    const url = new URL((await provider.initiate(withMethod("SBP"), "idem-1")).redirectUrl!);
-    expect(url.searchParams.get("s")).toBe(md5("7012:100.11:secret1:RUB:idem-1"));
+  const withMethod = (code: string, email: string | null = "buyer@example.com") =>
+    ({ id: "ord-1", currency: "RUB", amountCharged: new Prisma.Decimal("100.11"), paymentMethod: { code }, user: { email } }) as never;
+  const created = (location = "https://payment.duckgo.io/qr/?id=1") => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ type: "success", orderId: 1, location }),
+  });
+
+  it("creates card and SBP orders through the API with the payer's e-mail and address", async () => {
+    const { provider, fetchMock } = setup();
+    fetchMock.mockResolvedValue(created());
+    const res = await provider.initiate(withMethod("SBP"), "idem-1", { clientIp: "85.8.8.8" });
+    expect(res).toEqual({ providerRef: "idem-1", redirectUrl: "https://payment.duckgo.io/qr/?id=1" });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("https://api.fk.life/v1/orders/create");
+    const body = JSON.parse(init.body);
+    expect(body).toMatchObject({
+      shopId: 7012,
+      paymentId: "idem-1",
+      i: 44,
+      email: "buyer@example.com",
+      ip: "85.8.8.8",
+      amount: "100.11",
+      currency: "RUB",
+    });
+    const { signature, ...signed } = body;
+    expect(signature).toBe(apiSignature(signed, "api-key"));
+
+    fetchMock.mockClear();
+    await provider.initiate(withMethod("CARD"), "idem-2", { clientIp: "85.8.8.8" });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).i).toBe(36);
+  });
+
+  it("gives a customer without an e-mail an address on our own domain", async () => {
+    const { provider, fetchMock } = setup();
+    fetchMock.mockResolvedValue(created());
+    await provider.initiate(withMethod("SBP", null), "idem-1", { clientIp: "85.8.8.8" });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).email).toBe("order-ord-1@gulyaly.pro");
+  });
+
+  it("refuses to create an API order without the payer's public address", async () => {
+    const { provider, fetchMock } = setup();
+    for (const clientIp of [undefined, "", "127.0.0.1", "10.0.0.5", "192.168.1.2", "not-an-ip"]) {
+      await expect(provider.initiate(withMethod("SBP"), "idem-1", { clientIp })).rejects.toThrow("PAYMENT_CLIENT_IP_UNKNOWN");
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("an API error or a missing link is an error, never a guessed page", async () => {
+    const { provider, fetchMock } = setup([], false);
+    await expect(provider.initiate(withMethod("SBP"), "idem-1", { clientIp: "85.8.8.8" })).rejects.toThrow();
+    fetchMock.mockResolvedValue({ ok: true, status: 200, json: async () => ({ type: "success" }) });
+    await expect(provider.initiate(withMethod("SBP"), "idem-1", { clientIp: "85.8.8.8" })).rejects.toThrow(
+      "FreeKassa returned no payment page",
+    );
+  });
+
+  it("uses the hosted form, where the payer chooses, for a method without a system id", async () => {
+    const { provider, fetchMock } = setup();
+    const url = new URL((await provider.initiate(withMethod("CRYPTO"), "idem-1", { clientIp: "85.8.8.8" })).redirectUrl!);
+    expect(url.origin + url.pathname).toBe("https://pay.fk.money/");
+    expect(url.searchParams.has("i")).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("refuses a currency FreeKassa cannot charge", async () => {
